@@ -26,13 +26,18 @@ from .render_parameters import (
 
 VERSION = "0.5.0"
 PYTHON_MODULES = {
-    "edge_tts": "edge-tts",
     "lxml": "lxml",
     "PIL": "Pillow",
     "numpy": "numpy",
     "pptx": "python-pptx",
 }
-OPTIONAL_PYTHON_MODULES = {"openai": "openai"}
+OPTIONAL_PYTHON_MODULES = {
+    "kokoro_onnx": "kokoro-onnx",
+    "piper": "piper-tts",
+    "faster_whisper": "faster-whisper",
+    "edge_tts": "edge-tts",
+    "openai": "openai",
+}
 REQUIRED_FFMPEG_FILTERS = (
     "ass",
     "aformat",
@@ -190,6 +195,10 @@ def _doctor_payload(*, check_svg: bool = False) -> dict[str, object]:
         runtime = str(_runtime_dir())
     except SystemExit:
         runtime = None
+    from .local_tts import available_local_providers
+
+    local_tts_providers = available_local_providers()
+    has_any_tts = bool(local_tts_providers) or bool(optional_modules.get("edge-tts"))
     python_ok = sys.version_info >= (3, 11)
     passed = bool(
         python_ok
@@ -197,6 +206,7 @@ def _doctor_payload(*, check_svg: bool = False) -> dict[str, object]:
         and libreoffice
         and all(commands.values())
         and all(modules.values())
+        and has_any_tts
         and ffmpeg_capabilities["passed"]
     )
     payload: dict[str, object] = {
@@ -209,7 +219,8 @@ def _doctor_payload(*, check_svg: bool = False) -> dict[str, object]:
         "ffmpeg_capabilities": ffmpeg_capabilities,
         "python_packages": modules,
         "optional_python_packages": optional_modules,
-        "edge_tts_network_required": True,
+        "local_tts_providers": local_tts_providers,
+        "edge_tts_network_required": not bool(local_tts_providers),
     }
     if check_svg:
         svg_rendering = _svg_capabilities(environment)
@@ -246,7 +257,11 @@ def _doctor(as_json: bool, *, check_svg: bool = False) -> int:
             source = svg_rendering["browser_source"]
             source_label = f" ({source})" if source else ""
             print(f"SVG Chromium browser: {browser}{source_label}")
-        print("Edge TTS: network access required during rendering")
+        local_providers = payload.get("local_tts_providers") or []
+        if local_providers:
+            print(f"Local offline TTS providers: {', '.join(local_providers)} (no network required)")
+        else:
+            print("Local offline TTS providers: NONE (fallback edge-tts requires network)")
         print(f"Overall: {'PASS' if payload['passed'] else 'FAIL'}")
     return 0 if payload["passed"] else 2
 

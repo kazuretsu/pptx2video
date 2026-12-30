@@ -34,11 +34,16 @@ try:
         UnknownResponse,
         WebSocketError,
     )
-except ImportError as exc:  # pragma: no cover - depends on local env
-    raise SystemExit(
-        "[generate_edge_audio] edge_tts is not installed in this Python env. "
-        "Install the pptx2video package with its required dependencies."
-    ) from exc
+except ImportError:  # pragma: no cover - optional cloud backend only
+    edge_tts = None  # type: ignore[assignment]
+    NoAudioReceived = UnexpectedResponse = UnknownResponse = WebSocketError = RuntimeError  # type: ignore[misc,assignment]
+
+from .local_tts import (
+    DEFAULT_KOKORO_VOICE,
+    DEFAULT_PIPER_VOICE,
+    resolve_provider as _resolve_tts_provider,
+    synthesize_local_to_mp3,
+)
 
 # Transport-level failures worth another attempt. A malformed request would
 # fail identically every time, so the list stays narrow on purpose.
@@ -54,30 +59,36 @@ TRANSIENT_TTS_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
-DEFAULT_VOICE = "en-US-AriaNeural"
+DEFAULT_VOICE = DEFAULT_KOKORO_VOICE
 
 # Edge TTS is a remote service reached over a WebSocket, once per cache miss.
-# A session that closes without delivering audio raises NoAudioReceived, which
-# is transient far more often than it is a problem with the text: the same
-# input usually succeeds moments later. Without a retry, one such session ends
-# the whole run and discards every clip synthesized before it, so a deck fails
-# after minutes of work for a reason that has nothing to do with the deck.
+# Local CPU TTS (kokoro-onnx primary, piper-tts fallback) is now the default so
+# rendering works offline with zero closed-source cloud calls.
 TTS_MAX_ATTEMPTS = max(1, int(os.environ.get("PPTX2VIDEO_TTS_ATTEMPTS", "4")))
 TTS_RETRY_BASE_SECONDS = 1.5
 TTS_RETRY_MAX_SECONDS = 20.0
 TIMINGS_SCHEMA_VERSION = "paper2video_edge_word_boundaries.v1"
 TTS_CACHE_SCHEMA_VERSION = "paper2video_tts_cache.v1"
-TTS_PROVIDER = "edge-tts"
+TTS_PROVIDER = os.environ.get("PPTX2VIDEO_TTS_PROVIDER", "auto")
 
 
-def _edge_tts_version() -> str:
+def _provider_version(provider: str) -> str:
+    pkg_map = {
+        "kokoro": "kokoro-onnx",
+        "piper": "piper-tts",
+        "edge": "edge-tts",
+        "edge-tts": "edge-tts",
+    }
+    pkg = pkg_map.get(provider, provider)
     try:
-        return distribution_version("edge-tts")
-    except PackageNotFoundError:  # pragma: no cover - package metadata is normally present
-        return str(getattr(edge_tts, "__version__", "unknown"))
+        return distribution_version(pkg)
+    except PackageNotFoundError:
+        if provider in ("edge", "edge-tts") and edge_tts is not None:
+            return str(getattr(edge_tts, "__version__", "unknown"))
+        return "local"
 
 
-TTS_PROVIDER_VERSION = _edge_tts_version()
+TTS_PROVIDER_VERSION = _provider_version("kokoro")
 
 
 def find_ffmpeg_pair(
@@ -279,6 +290,11 @@ def load_rate_plan(path: Path, *, allow_unsafe: bool) -> str:
 
 
 async def synthesize_section(text: str, *, voice: str, rate: str, pitch: str, out_path: Path) -> None:
+    if edge_tts is None:
+        raise RuntimeError(
+            "edge-tts is not installed. Use the default local TTS (--provider auto|kokoro|piper) "
+            "or install optional cloud backend: pip install 'pptx2video[cloud-tts]'."
+        )
     communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
     await communicate.save(str(out_path))
 
@@ -300,6 +316,11 @@ async def synthesize_section_with_timings(
     pitch: str,
     out_path: Path,
 ) -> list[dict]:
+    if edge_tts is None:
+        raise RuntimeError(
+            "edge-tts is not installed. Use the default local TTS (--provider auto|kokoro|piper) "
+            "or install optional cloud backend: pip install 'pptx2video[cloud-tts]'."
+        )
     communicate = edge_tts.Communicate(
         text=text,
         voice=voice,
@@ -472,16 +493,20 @@ async def _materialize_tts_unit(
     out_path: Path,
     collect_timings: bool,
     cache_dir: Path | None,
-    provider_version: str,
+    provider: str = "auto",
+    provider_version: str = TTS_PROVIDER_VERSION,
     label: str = "",
 ) -> tuple[list[dict], dict[str, str]]:
     normalized_text = normalize_script_text(text)
+    resolved_provider = _resolve_tts_provider(provider)
+    effective_version = _provider_version(resolved_provider)
     identity = build_tts_cache_identity(
         normalized_text,
         voice=voice,
         rate=rate,
         pitch=pitch,
-        provider_version=provider_version,
+        provider=resolved_provider,
+        provider_version=effective_version,
     )
     if cache_dir is not None:
         restored, words = restore_cached_tts(
@@ -491,18 +516,40 @@ async def _materialize_tts_unit(
             require_timings=collect_timings,
         )
         if restored:
-            print(f"[edge-tts] cache hit {identity['cache_key'][:12]} -> {out_path}")
+            print(f"[tts/{resolved_provider}] cache hit {identity['cache_key'][:12]} -> {out_path}")
             return words, {**identity, "cache_status": "hit"}
 
-    words = await _synthesize_with_retry(
-        normalized_text,
-        voice=voice,
-        rate=rate,
-        pitch=pitch,
-        out_path=out_path,
-        collect_timings=collect_timings,
-        label=label or identity["cache_key"][:12],
-    )
+    if resolved_provider == "edge":
+        words = await _synthesize_with_retry(
+            normalized_text,
+            voice=voice,
+            rate=rate,
+            pitch=pitch,
+            out_path=out_path,
+            collect_timings=collect_timings,
+            label=label or identity["cache_key"][:12],
+        )
+    else:
+        used_provider, _used_voice, words = await asyncio.to_thread(
+            synthesize_local_to_mp3,
+            normalized_text,
+            provider=provider,
+            voice=voice,
+            rate=rate,
+            out_path=out_path,
+            collect_timings=collect_timings,
+        )
+        if used_provider != resolved_provider:
+            resolved_provider = used_provider
+            effective_version = _provider_version(resolved_provider)
+            identity = build_tts_cache_identity(
+                normalized_text,
+                voice=voice,
+                rate=rate,
+                pitch=pitch,
+                provider=resolved_provider,
+                provider_version=effective_version,
+            )
     if cache_dir is not None:
         store_cached_tts(
             cache_dir,
@@ -706,6 +753,7 @@ async def synthesize_all(
     outdir: Path,
     collect_timings: bool,
     cache_dir: Path | None = None,
+    provider: str = "auto",
     provider_version: str = TTS_PROVIDER_VERSION,
 ) -> tuple[list[dict], list[dict]]:
     manifest = []
@@ -729,7 +777,7 @@ async def synthesize_all(
         words: list[dict] = []
         timing_parts: list[dict[str, object]] = []
         cache_units: list[dict[str, str]] = []
-        provider = TTS_PROVIDER
+        section_provider = provider
         post_roll_seconds = _nonnegative_seconds(
             sec.get("post_roll_seconds"),
             label=f"section {sid} post_roll_seconds",
@@ -737,7 +785,7 @@ async def synthesize_all(
         if text:
             parts = _section_tts_parts(sec, sid, text)
             print(
-                f"[edge-tts] {sid} ({len(text)} chars, {len(parts)} cache unit(s), "
+                f"[tts/{provider}] {sid} ({len(text)} chars, {len(parts)} cache unit(s), "
                 f"voice={voice}, rate={rate}) "
                 f"-> {out_path}"
             )
@@ -758,9 +806,11 @@ async def synthesize_all(
                         out_path=pristine_part_path,
                         collect_timings=collect_timings,
                         cache_dir=cache_dir,
+                        provider=provider,
                         provider_version=provider_version,
                         label=f"section {sid} part {index + 1}/{len(parts)}",
                     )
+                    section_provider = cache_unit.get("provider", section_provider)
                     pre_roll_seconds = float(part.get("pre_roll_seconds") or 0.0)
                     sequenced_part_path = parts_dir / f"part-{index + 1:04d}.sequenced.mp3"
                     _prefix_audio_with_silence(
@@ -792,7 +842,7 @@ async def synthesize_all(
                 raise ValueError(
                     f"section {sid} is silent and ffmpeg is required to create its audio track"
                 )
-            print(f"[edge-tts] {sid} (silent, {duration:.3f}s) -> {out_path}")
+            print(f"[tts] {sid} (silent, {duration:.3f}s) -> {out_path}")
             subprocess.run(
                 [
                     ffmpeg,
@@ -811,14 +861,14 @@ async def synthesize_all(
                 ],
                 check=True,
             )
-            provider = "generated-silence"
+            section_provider = "generated-silence"
         manifest.append({
             "id": sid,
             "heading": sec.get("heading", sid),
             "file": out_path.name,
             "bytes": out_path.stat().st_size,
-            "provider": provider,
-            "provider_version": provider_version if provider == TTS_PROVIDER else None,
+            "provider": section_provider,
+            "provider_version": _provider_version(section_provider) if section_provider != "generated-silence" else None,
             "voice": voice,
             "rate": rate,
             "pitch": pitch,
@@ -869,23 +919,31 @@ async def synthesize_all(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate pptx2video narration audio with edge-tts.")
+    ap = argparse.ArgumentParser(
+        description="Generate pptx2video narration audio (local Kokoro/Piper TTS default; optional edge-tts)."
+    )
     ap.add_argument("script", help="Path to script JSON")
     ap.add_argument(
         "--outdir",
         required=True,
         help="Directory for portable MP3 files and their logical-ID manifest",
     )
+    ap.add_argument(
+        "--provider",
+        choices=["auto", "kokoro", "piper", "edge"],
+        default=os.environ.get("PPTX2VIDEO_TTS_PROVIDER", "auto"),
+        help="TTS backend (default: auto -> local kokoro-onnx, fallback piper-tts).",
+    )
     ap.add_argument("--voice", default=None,
-                    help=f"Edge voice name (default: script.edge_voice or {DEFAULT_VOICE})")
-    ap.add_argument("--rate", default=None, help="Edge rate adjustment, e.g. +0%%, -8%%, +10%%")
+                    help=f"Voice name (default: script.voice / script.edge_voice or {DEFAULT_VOICE})")
+    ap.add_argument("--rate", default=None, help="Rate adjustment, e.g. +0%%, -8%%, +10%%")
     ap.add_argument("--rate-plan", default=None,
                     help="Optional plan_tts_rate.py JSON. Uses recommended_edge_rate and refuses unsafe plans.")
     ap.add_argument("--allow-unsafe-rate-plan", action="store_true",
                     help="Allow a rate plan whose status says the script should be rewritten. Experimental only.")
-    ap.add_argument("--pitch", default="+0Hz", help="Edge pitch adjustment, e.g. +0Hz")
+    ap.add_argument("--pitch", default="+0Hz", help="Pitch adjustment (edge backend only), e.g. +0Hz")
     ap.add_argument("--timings-out", default=None,
-                    help="Optional JSON path for Edge WordBoundary timings used by visual cue alignment.")
+                    help="Optional JSON path for word-boundary timings used by visual cue alignment.")
     cache_group = ap.add_mutually_exclusive_group()
     cache_group.add_argument(
         "--cache-dir",
@@ -908,7 +966,7 @@ def main() -> int:
     if not isinstance(sections, list) or not sections:
         sys.exit("[generate_edge_audio] script JSON has no sections array")
 
-    voice = args.voice or payload.get("edge_voice") or DEFAULT_VOICE
+    voice = args.voice or payload.get("voice") or payload.get("edge_voice") or DEFAULT_VOICE
     if args.rate_plan:
         rate = load_rate_plan(Path(args.rate_plan).resolve(), allow_unsafe=args.allow_unsafe_rate_plan)
         if args.rate and args.rate != rate:
@@ -927,6 +985,7 @@ def main() -> int:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        resolved_provider = _resolve_tts_provider(args.provider)
         manifest, timing_sections = asyncio.run(
             synthesize_all(
                 sections,
@@ -936,6 +995,8 @@ def main() -> int:
                 outdir=outdir,
                 collect_timings=args.timings_out is not None,
                 cache_dir=cache_dir,
+                provider=args.provider,
+                provider_version=_provider_version(resolved_provider),
             )
         )
     except Exception as exc:
@@ -947,16 +1008,16 @@ def main() -> int:
         timings_path.parent.mkdir(parents=True, exist_ok=True)
         timings_payload = {
             "schema_version": TIMINGS_SCHEMA_VERSION,
-            "provider": "edge-tts",
-            "provider_version": TTS_PROVIDER_VERSION,
+            "provider": resolved_provider,
+            "provider_version": _provider_version(resolved_provider),
             "voice": voice,
             "rate": rate,
             "pitch": args.pitch,
             "sections": timing_sections,
         }
         timings_path.write_text(json.dumps(timings_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"[edge-tts] wrote word-boundary timings to {timings_path}")
-    print(f"\n[edge-tts] wrote {len(manifest)} clips to {outdir}")
+        print(f"[tts/{resolved_provider}] wrote word-boundary timings to {timings_path}")
+    print(f"\n[tts/{resolved_provider}] wrote {len(manifest)} clips to {outdir}")
     return 0
 
 
